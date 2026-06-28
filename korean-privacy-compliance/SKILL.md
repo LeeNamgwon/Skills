@@ -5,9 +5,9 @@ description: |
   Network Act (정보통신망법), and 안전성 확보조치 기준 when writing Spring (Spring Boot / Spring MVC / Spring Security / Spring Data JPA) backend code.
 
   Invoke whenever the user writes Spring backend code that touches personal data of Korean users — and assume Korean users unless the user has explicitly said otherwise. Triggers include:
-    - Korean phrases: 개인정보, 회원가입, 로그인, 본인인증, 주민등록번호, 휴대폰번호, 동의, 마이페이지, 회원탈퇴, 개인정보처리방침, 가명처리, 비식별, 마이데이터.
-    - Code patterns: @Entity/JPA mapping for User/Member/Customer; password hashing; field types for `phone`, `email`, `rrn`/`jumin`, `ssn`, `card`, `account`, `address`, `birth`; OAuth/SNS login; CI/DI handling; consent flags; signup/login/회원탈퇴 endpoints; audit logs; data export.
-    - Spring artifacts: `application.yml` with datasource for a Korean service; logback masking; Spring Security config; `@RestController` for `/api/users`, `/api/members`, `/api/auth`.
+    - Korean phrases: 개인정보, 회원가입, 로그인, 본인인증, 주민등록번호, 휴대폰번호, 위치정보, 위치추적, 동의, 마이페이지, 회원탈퇴, 개인정보처리방침, 가명처리, 비식별, 익명처리, 마이데이터.
+    - Code patterns: @Entity/JPA mapping for User/Member/Customer; password hashing; field types for `phone`, `mobile`, `email`, `rrn`/`jumin`, `ssn`, `card`, `account`, `address`, `birth`, `lat`/`lng`/`latitude`/`longitude`/`location`/`geohash`/`coordinate`; OAuth/SNS login; CI/DI handling; consent flags; signup/login/회원탈퇴 endpoints; audit logs; data export.
+    - Spring artifacts: `application.yml` with datasource for a Korean service; logback masking; Spring Security config; `@RestController` for `/api/users`, `/api/members`, `/api/auth`, `/api/location`, `/api/track`.
 
   Do NOT invoke for: non-Korean services (the user explicitly named a non-KR market), pure infrastructure code with no personal data, or general Spring questions unrelated to user data.
 ---
@@ -53,9 +53,18 @@ description: |
 - 주민등록번호, 여권번호, 운전면허번호, 외국인등록번호 → 양방향 암호화
 - 신용카드번호, 계좌번호 → 양방향 암호화
 - 바이오정보(지문·얼굴·홍채 템플릿) → 양방향 암호화
+- **휴대폰번호** → 양방향 암호화 + 검색용 HMAC 해시 (`references/spring-patterns.md` §12)
+- **위치정보(개인위치정보)** → 양방향 암호화 또는 일반화/클로킹 (`references/spring-patterns.md` §13). 위치정보법 별도 적용.
 - 인터넷 구간 전송 → **TLS 1.2 이상** (HTTP 노출 엔드포인트 만들지 않기)
 
 JPA에서는 `@Convert(converter = AesCryptoConverter.class)` 같은 **AttributeConverter** 패턴 사용. 예제는 `references/spring-patterns.md` §2.
+
+### 1-3-bis. 휴대폰번호 / 위치정보 비식별화 우선 원칙
+
+원본 정확도가 필요 없으면 **수집 시점에 비식별화** 한다. 원본을 저장한 뒤 익명화하는 것보다, 처음부터 일반화/클로킹된 값만 받는 편이 안전하다.
+
+- **휴대폰번호**: 발송·본인확인 용도면 암호화 저장 + HMAC 해시 검색. 분석·로그 용도면 가명처리(`pseudonymize`) 또는 마스킹(`010-****-5678`). 통계용이면 일반화(`010-12**-****`). 패턴: §12.
+- **위치정보**: 정확도 요구를 분류한다. 배달·내비(정밀) → 암호화 + 즉시 파기 / 추천(동네) → geohash 5~6자리 일반화 / 분석(집계) → 공간 클로킹 + k-익명성(k≥5). 패턴: §13. 위치정보법상 **수집 사실 확인자료는 6개월 보관** → 자동 파기 배치 필수.
 
 ### 1-4. 로그
 - 개인정보를 **로그에 그대로 찍지 않는다**. `log.info("user = {}", user)` 같이 toString 으로 노출되는 코드를 만들지 않는다.

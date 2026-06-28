@@ -550,3 +550,400 @@ public class MarketingSender {
 | 광고성 SMS에 (광고) 누락 | 정보통신망법 위반 | 본문 시작에 (광고) 포함 |
 | AWS Tokyo 리전에 PII 저장 후 미고지 | 국외이전 미동의 | 동의 또는 Seoul 리전 |
 | 관리자가 회원 전체 조회 가능 | 접근권한 최소화 위반 | 권한별 view 분리, AccessLog 필수 |
+| 휴대폰 평문 컬럼으로 LIKE 검색 | 암호화 의무 위반 + 검색 가능 = 누출 위험 | 암호화 + HMAC 검색 컬럼 |
+| 위도/경도 raw 저장 | 위치정보법 + 개보법 위반 | geohash 일반화 + 암호화 |
+| 위치 이력 무기한 보관 | 위치정보법 6개월 의무 위반 | 자동 파기 배치 |
+
+---
+
+## §12. 휴대폰번호 — 암호화 + 비식별화
+
+휴대폰번호는 한국에서 사실상의 식별자(본인확인·간편로그인·알림톡). 다음 4가지 패턴을 상황별로 조합한다.
+
+| 용도 | 권장 |
+|---|---|
+| 원본 저장 (발송·본인확인용) | **AES-GCM 양방향 암호화** + **HMAC 해시(검색용)** |
+| 로그·응답 표시 | **마스킹** (`010-****-5678`) |
+| 분석·통계 (재식별 불가) | **가명처리**: HMAC + 키 폐기 또는 **일반화** (`010-12**-****`) |
+| 외부 제공·공유 | **익명처리** 또는 **토큰화** (Tokenization) |
+
+### 12-1. PhoneCryptoService — 통합 서비스
+
+```java
+// PhoneCryptoService.java
+// 법 제29조 / 안전성 확보조치 제7조: 휴대폰번호는 가명/익명처리 또는 암호화 권장
+@Service
+@RequiredArgsConstructor
+public class PhoneCryptoService {
+
+    private final AesGcmCryptoConverter aesConverter;  // §2 의 컨버터 재사용
+    private final HmacHasher hmac;                     // §12-2
+
+    /** 입력 정규화: '+82 10-1234-5678' → '01012345678' */
+    public String normalize(String raw) {
+        if (raw == null) return null;
+        String digits = raw.replaceAll("\\D", "");
+        if (digits.startsWith("82")) digits = "0" + digits.substring(2);
+        if (!digits.matches("01[016789]\\d{7,8}")) {
+            throw new IllegalArgumentException("invalid Korean mobile number");
+        }
+        return digits;
+    }
+
+    /** 저장용 암호문 (AES-256-GCM) */
+    public String encrypt(String normalized) {
+        return aesConverter.convertToDatabaseColumn(normalized);
+    }
+
+    public String decrypt(String stored) {
+        return aesConverter.convertToEntityAttribute(stored);
+    }
+
+    /** 정확 일치 검색용 — HMAC-SHA256 + pepper */
+    public String searchHash(String normalized) {
+        return hmac.hash(normalized);
+    }
+
+    /** UI/로그 마스킹: 01012345678 → 010-****-5678 */
+    public String mask(String normalized) {
+        if (normalized == null || normalized.length() < 8) return normalized;
+        String head = normalized.substring(0, 3);
+        String tail = normalized.substring(normalized.length() - 4);
+        return head + "-****-" + tail;
+    }
+
+    /** 부분 일반화: 010-1234-5678 → 010-12**-**** (k-익명성 그룹용) */
+    public String generalize(String normalized) {
+        if (normalized == null || normalized.length() < 8) return normalized;
+        return normalized.substring(0, 5) + "**-****";
+    }
+
+    /** 가명처리: HMAC 토큰 — 결합키(pepper)는 별도 보관, 폐기 시 비식별 완료 */
+    public String pseudonymize(String normalized) {
+        return "PHN_" + hmac.hash(normalized).substring(0, 16);
+    }
+}
+```
+
+### 12-2. HmacHasher — 검색·가명처리 공용
+
+```java
+// HmacHasher.java
+@Component
+public class HmacHasher {
+
+    // pepper 는 DB·암호키와 다른 별도 KMS/Vault 슬롯에 보관
+    @Value("${app.hmac.pepper}")
+    private String base64Pepper;
+
+    public String hash(String value) {
+        if (value == null) return null;
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(Base64.getDecoder().decode(base64Pepper), "HmacSHA256"));
+            byte[] out = mac.doFinal(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(out);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+```
+
+### 12-3. Member 엔티티에 적용
+
+```java
+@Entity
+public class Member {
+
+    @Id @GeneratedValue
+    private Long id;
+
+    /** 암호화된 휴대폰 — 발송·본인확인 시 복호화 */
+    @Column(name = "phone_enc", length = 256)
+    private String phoneEnc;
+
+    /** 정확 일치 검색용 해시 (인덱스 부여) */
+    @Column(name = "phone_hash", length = 64, unique = true)
+    private String phoneHash;
+
+    /** 분석/관리자 화면 표시용 일반화 값 (선택) */
+    @Column(name = "phone_generalized", length = 16)
+    private String phoneGeneralized;
+
+    public void setPhone(String raw, PhoneCryptoService svc) {
+        String n = svc.normalize(raw);
+        this.phoneEnc = svc.encrypt(n);
+        this.phoneHash = svc.searchHash(n);
+        this.phoneGeneralized = svc.generalize(n);
+    }
+}
+
+// Repository — 평문 없이 검색
+public interface MemberRepository extends JpaRepository<Member, Long> {
+    Optional<Member> findByPhoneHash(String phoneHash);
+}
+
+@Service
+@RequiredArgsConstructor
+public class MemberLookupService {
+    private final MemberRepository repo;
+    private final PhoneCryptoService phoneCrypto;
+
+    public Optional<Member> findByPhone(String rawPhone) {
+        String n = phoneCrypto.normalize(rawPhone);
+        return repo.findByPhoneHash(phoneCrypto.searchHash(n));
+    }
+}
+```
+
+### 12-4. 분석 파이프라인 — 가명처리
+
+```java
+// 원천 → 분석 DB 적재 시 휴대폰은 가명 토큰으로만 흘림
+@Component
+@RequiredArgsConstructor
+public class AnalyticsExporter {
+
+    private final PhoneCryptoService phoneCrypto;
+
+    public AnalyticsEvent toAnalytics(Event src) {
+        return AnalyticsEvent.builder()
+                .phoneToken(phoneCrypto.pseudonymize(phoneCrypto.normalize(src.getPhone())))
+                .eventType(src.getEventType())
+                .occurredAt(src.getOccurredAt())
+                .build();
+    }
+}
+```
+
+가명처리의 비식별 강도는 **pepper 의 분리 보관·관리** 에 달려 있다. pepper 가 분석 DB 와 같은 저장소에 있으면 가명처리로 인정되지 않을 수 있다.
+
+---
+
+## §13. 위치정보 — 암호화 + 비식별화
+
+위치정보는 **위치정보법** 적용 대상. 「개인위치정보」(개인을 식별할 수 있는 위치)는 **별도 동의** + 6개월 자료 보관 등 강한 규제. 따라서 처음부터 비식별화·일반화하여 「개인위치정보 아님」으로 만드는 설계가 효율적이다.
+
+| 용도 | 권장 |
+|---|---|
+| 실시간 배달·내비 (정확도 필수) | 짧은 보관 + **AES-GCM 암호화** + 사용 후 즉시 파기 |
+| 통계/히트맵 (집계 가능) | **geohash 일반화** (5~6자리) + 익명처리 |
+| 외부 제공/공유 | **K-익명성 보장 격자** + 노이즈 추가 |
+| 분석 (재식별 불가 목표) | **공간 클로킹** (반경 N미터 내 무작위) |
+
+### 13-1. 정밀도 vs 식별 가능성 (lat/lng 소수점)
+
+| 소수점 | 대략적 정확도 | 식별 위험 |
+|---|---|---|
+| 5–6자리 | ~1m | 매우 높음 (개인위치정보) |
+| 4자리 | ~11m | 높음 |
+| 3자리 | ~110m | 중간 |
+| 2자리 | ~1.1km | 낮음 |
+| 1자리 | ~11km | 매우 낮음 |
+
+용도에 맞는 최소 정밀도만 저장한다. 카페 추천이면 3자리, 도시 통계면 2자리.
+
+### 13-2. LocationCryptoService
+
+```java
+// LocationCryptoService.java
+// 위치정보법 제16조 + 개보법 안전성 확보조치 제7조
+@Service
+@RequiredArgsConstructor
+public class LocationCryptoService {
+
+    private final AesGcmCryptoConverter aesConverter;
+
+    /** 원본 좌표 저장 (실시간 배달·내비처럼 정확도 필수 시) */
+    public String encrypt(double lat, double lng) {
+        String joined = lat + "," + lng;
+        return aesConverter.convertToDatabaseColumn(joined);
+    }
+
+    public double[] decrypt(String enc) {
+        String[] parts = aesConverter.convertToEntityAttribute(enc).split(",");
+        return new double[]{ Double.parseDouble(parts[0]), Double.parseDouble(parts[1]) };
+    }
+
+    /** 일반화: 소수점 자릿수 truncation */
+    public double[] generalize(double lat, double lng, int decimals) {
+        double f = Math.pow(10, decimals);
+        return new double[]{ Math.floor(lat * f) / f, Math.floor(lng * f) / f };
+    }
+
+    /** geohash 일반화 — precision 5 ≒ 4.9km, 6 ≒ 1.2km, 7 ≒ 153m */
+    public String geohash(double lat, double lng, int precision) {
+        return GeoHash.encodeHash(lat, lng, precision);  // davidmoten/geo
+    }
+
+    /** 공간 클로킹 — 반경 N미터 내 균등분포 노이즈 */
+    public double[] cloak(double lat, double lng, double radiusMeters) {
+        double r = radiusMeters * Math.sqrt(ThreadLocalRandom.current().nextDouble());
+        double theta = ThreadLocalRandom.current().nextDouble() * 2 * Math.PI;
+        // 1도 ≒ 위도 111,320m
+        double dLat = (r * Math.cos(theta)) / 111_320d;
+        double dLng = (r * Math.sin(theta)) / (111_320d * Math.cos(Math.toRadians(lat)));
+        return new double[]{ lat + dLat, lng + dLng };
+    }
+
+    /** 차분 프라이버시 — Laplace 노이즈 */
+    public double[] differentialPrivacy(double lat, double lng, double epsilon) {
+        double sensitivityMeters = 100;
+        double scale = (sensitivityMeters / 111_320d) / epsilon;
+        return new double[]{
+            lat + laplace(scale),
+            lng + laplace(scale)
+        };
+    }
+
+    private double laplace(double scale) {
+        double u = ThreadLocalRandom.current().nextDouble() - 0.5;
+        return -scale * Math.signum(u) * Math.log(1 - 2 * Math.abs(u));
+    }
+}
+```
+
+### 13-3. UserLocation 엔티티
+
+```java
+@Entity
+@Table(name = "user_location")
+public class UserLocation {
+
+    @Id @GeneratedValue
+    private Long id;
+
+    private Long memberId;
+
+    /** 원본 좌표 — 암호화 (정확도 필요 시에만) */
+    @Column(name = "coord_enc", length = 256)
+    private String coordEnc;
+
+    /** 일반화 좌표 (소수 2~3자리) — 분석·UI 표시 */
+    private Double latGeneral;
+    private Double lngGeneral;
+
+    /** geohash — 집계·인덱싱 */
+    @Column(length = 12)
+    private String geohash;
+
+    @Column(name = "collected_at")
+    private LocalDateTime collectedAt;
+
+    /** 위치정보법: 자료 보관 6개월. 만료시각 인덱싱하여 자동 파기 */
+    @Column(name = "expires_at")
+    private LocalDateTime expiresAt;
+}
+```
+
+### 13-4. 수집 시점 비식별화
+
+```java
+@Service
+@RequiredArgsConstructor
+public class LocationIngestService {
+
+    private final LocationCryptoService loc;
+    private final ConsentService consent;
+    private final UserLocationRepository repo;
+
+    /** 위치정보법 제18조: 수집 시 별도 동의 필수 */
+    @Transactional
+    public void ingest(Long memberId, double lat, double lng, LocationPurpose purpose) {
+        if (!consent.has(memberId, ConsentType.LOCATION)) {
+            throw new ConsentMissingException("LOCATION");
+        }
+        UserLocation u = new UserLocation();
+        u.setMemberId(memberId);
+
+        switch (purpose) {
+            case REALTIME_DELIVERY -> {
+                u.setCoordEnc(loc.encrypt(lat, lng));  // 정밀 보존
+                double[] g = loc.generalize(lat, lng, 3);
+                u.setLatGeneral(g[0]); u.setLngGeneral(g[1]);
+                u.setGeohash(loc.geohash(lat, lng, 7));
+            }
+            case RECOMMENDATION -> {
+                // 동네 단위 추천이면 원본 저장 자체를 피한다
+                double[] g = loc.generalize(lat, lng, 2);
+                u.setLatGeneral(g[0]); u.setLngGeneral(g[1]);
+                u.setGeohash(loc.geohash(lat, lng, 5));
+            }
+            case ANALYTICS -> {
+                // 노이즈 추가 후 격자만 저장
+                double[] c = loc.cloak(lat, lng, 500);
+                u.setGeohash(loc.geohash(c[0], c[1], 6));
+            }
+        }
+        u.setCollectedAt(LocalDateTime.now());
+        u.setExpiresAt(LocalDateTime.now().plusMonths(6));  // 위치정보법
+        repo.save(u);
+    }
+}
+
+public enum LocationPurpose {
+    REALTIME_DELIVERY,   // 정확도 필수 — 사용 후 즉시 파기 권장
+    RECOMMENDATION,      // 일반화로 충분
+    ANALYTICS            // 클로킹 + 익명
+}
+```
+
+### 13-5. 위치정보법 — 6개월 자동 파기
+
+```java
+// 위치정보법 제16조: 위치정보 수집·이용·제공 사실 확인자료 6개월 보관
+@Component
+@RequiredArgsConstructor
+public class LocationPurgeJob {
+
+    private final UserLocationRepository repo;
+
+    @Scheduled(cron = "0 30 4 * * *")
+    @Transactional
+    public void purgeExpired() {
+        int n = repo.deleteAllByExpiresAtBefore(LocalDateTime.now());
+        log.info("purged expired locations = {}", n);
+    }
+}
+```
+
+### 13-6. K-익명성 격자 집계 — 외부 제공·대시보드
+
+```java
+// k-익명성 보장: 한 셀에 정보주체 < k 이면 마스킹
+@Service
+@RequiredArgsConstructor
+public class LocationAggregator {
+
+    private final UserLocationRepository repo;
+    private static final int K = 5;  // 최소 5명
+
+    /** geohash 격자별 집계 — k 미만은 출력 제외 */
+    public List<GridStat> aggregate(int geohashPrecision) {
+        return repo.countByGeohashPrefix(geohashPrecision).stream()
+                .filter(row -> row.distinctMembers() >= K)
+                .map(row -> new GridStat(row.geohash(), row.count()))
+                .toList();
+    }
+}
+```
+
+### 13-7. 동의·고지 항목 (위치정보법 제18조)
+
+위치정보 수집 동의 시 반드시 고지:
+- 이용약관 명칭
+- 위치정보 수집·이용·제공 목적
+- 위치정보 보관 근거 및 기간 (6개월)
+- 위치정보 제3자 제공 시 받는 자·목적·항목
+- 위치정보주체의 권리(열람·정정·삭제·동의철회)
+- 수집·이용·제공에 동의하지 않을 권리
+
+```java
+public enum ConsentType {
+    // ... 기존
+    LOCATION(false),               // 위치정보법 제18조
+    LOCATION_THIRD_PARTY(false);   // 위치정보 제3자 제공
+}
+```
+
